@@ -33,8 +33,8 @@ uint8_t RGBPinsList[] = { 11, 0, 1, 2, 3, 4, 5 }; // CLK, R0, G0, B0, R1, G1, B1
  * 
  */
  
-#define DISPLAYS_ACROSS 2
-#define DISPLAYS_DOWN 2
+#define DISPLAYS_ACROSS 4
+#define DISPLAYS_DOWN 3
 #define ENABLE_DUAL_BUFFER false
 #define PANELTYPE RGB32x32_S8_maxmurugan
 #define PANELCOLORMODE COLOR_4BITS

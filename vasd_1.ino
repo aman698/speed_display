@@ -62,25 +62,38 @@ struct adc {
 };
 #define ADC ((struct adc*)0x4004C000)
 
+// EEPROM layout - dedicated configured-flags instead of reusing data-byte values
+// (255, or <254) as "unset" sentinels, which collided with legitimate IP octets/ports.
+#define EEPROM_ADDR_IP0 0
+#define EEPROM_ADDR_IP1 1
+#define EEPROM_ADDR_IP2 2
+#define EEPROM_ADDR_IP3 3
+#define EEPROM_ADDR_IP_FLAG 4
+#define EEPROM_ADDR_PORT_LO 5
+#define EEPROM_ADDR_PORT_HI 6
+#define EEPROM_ADDR_PORT_FLAG 7
+#define EEPROM_FLAG_SET 0xA5
+
 EthernetClient client;
 // Constructed in setup() once the EEPROM-stored port (if any) is known -
 // EthernetServer's listen port can only be set at construction time, and a
 // global object here would be built before EEPROM.begin()/EEPROM.read() can
 // run, which is why the SETS command never actually changed the port before.
 EthernetServer* server = nullptr;
-String AliveN = "START,ALIVE,";
 
-// Bottom-left corner counter - NOT wall-clock time (there's no way to fetch
-// real time automatically here: the RP2040 has no RTC, and a raw ping can't
-// be seen by our code at all - the W5500 answers ICMP in hardware, invisible
-// to the sketch). Instead this is a "time since last message" counter: it
-// resets to 00:00:00 the instant any command/data arrives from a connected
-// client, then free-runs upward until the next one arrives. At a glance it
-// tells you how long it's been since the sign last heard from its controller.
-bool clockSynced = false;
-uint8_t clockBaseH = 0, clockBaseM = 0, clockBaseS = 0;
-unsigned long clockBaseMillis = 0;
-int8_t clockLastDrawnSecond = -1;
+// Bottom-right connection timer - NOT wall-clock time (there's no way to
+// fetch real time automatically here: the RP2040 has no RTC, and a raw ping
+// can't be seen by our code at all - the W5500 answers ICMP in hardware,
+// invisible to the sketch). It starts at 00:00:00 the moment a client IP is
+// first seen (or a *different* client IP starts talking to it), then just
+// free-runs upward - it does NOT reset on every message from the SAME
+// client, so it reads as a continuously-counting "connected for" timer
+// rather than a "time since last message" counter.
+bool connTimerSynced = false;
+uint8_t connTimerBaseH = 0, connTimerBaseM = 0, connTimerBaseS = 0;
+unsigned long connTimerBaseMillis = 0;
+int8_t connTimerLastDrawnSecond = -1;
+IPAddress lastClientIP(0, 0, 0, 0);
 
 DMD_RGB<PANELTYPE, PANELCOLORMODE> PANEL(
   addressMuxList,
@@ -136,11 +149,9 @@ DMD_Standard_Font fontStatus(System5x7);  // tiny 5x7 font for the UNDERSPEED/OV
 //float getTemperature();
 void HeartBeat();
 void checkHardReset();
-String getMessageEthernetk();
 int parseCommand(String str);
-void printAlive();
 void writeToDisplay();
-void clearDisplay(int x1, int x2, int y1, int y2);
+void clearDisplay(int x1, int y1, int x2, int y2);
 
 void clearDisplay(int x1, int y1, int x2, int y2) {
   int i = x1;
@@ -171,38 +182,41 @@ uint16_t colourFromCode(int code) {
   }
 }
 
-void setClock(int h, int m, int s) {
-  clockBaseH = h;
-  clockBaseM = m;
-  clockBaseS = s;
-  clockBaseMillis = millis();
-  clockSynced = true;
-  clockLastDrawnSecond = -1;  // force an immediate redraw
+void setConnTimer(int h, int m, int s) {
+  connTimerBaseH = h;
+  connTimerBaseM = m;
+  connTimerBaseS = s;
+  connTimerBaseMillis = millis();
+  connTimerSynced = true;
+  connTimerLastDrawnSecond = -1;  // force an immediate redraw
 }
 
-// Draws HH:MM:SS in the bottom-left corner. Cheap to call every loop() -
+// Draws HH:MM:SS in the bottom-right corner. Cheap to call every loop() -
 // it only actually redraws when the second has changed (or force=true,
 // used right after something else has cleared the screen).
-void drawClock(bool force) {
-  if (!clockSynced) return;
+void drawConnTimer(bool force) {
+  if (!connTimerSynced) return;
 
-  unsigned long elapsedSec = (millis() - clockBaseMillis) / 1000;
-  unsigned long total = (unsigned long)clockBaseH * 3600UL + clockBaseM * 60UL + clockBaseS + elapsedSec;
+  unsigned long elapsedSec = (millis() - connTimerBaseMillis) / 1000;
+  unsigned long total = (unsigned long)connTimerBaseH * 3600UL + connTimerBaseM * 60UL + connTimerBaseS + elapsedSec;
   total %= 86400UL;
   int h = total / 3600UL;
   int m = (total % 3600UL) / 60UL;
   int s = total % 60UL;
 
-  if (!force && s == clockLastDrawnSecond) return;
-  clockLastDrawnSecond = s;
+  if (!force && s == connTimerLastDrawnSecond) return;
+  connTimerLastDrawnSecond = s;
 
   char buf[9];
   sprintf(buf, "%02d:%02d:%02d", h, m, s);
 
   PANEL.selectFont(&fontStatus, 0);
+  int w = PANEL.stringWidth(buf);
+  int x = PANEL.width() - w;
+  if (x < 0) x = 0;
   int y = PANEL.height() - fontStatus.get_height();
   PANEL.setTextColor(WHITE, BLACK);
-  PANEL.drawStringX(0, y, buf, WHITE, 0);
+  PANEL.drawStringX(x, y, buf, WHITE, 0);
   PANEL.swapBuffers(true);
 }
 
@@ -248,7 +262,9 @@ void writeToDisplay(int x, int y, String text, int fontColour, int fontSize) {
   }
 
   char buf[100];
-  text.toCharArray(buf, text.length() + 1);
+  size_t copyLen = text.length();
+  if (copyLen > sizeof(buf) - 1) copyLen = sizeof(buf) - 1;  // clamp - text.length()+1 used to overflow buf for messages >=100 chars
+  text.toCharArray(buf, copyLen + 1);
   uint16_t fclr = colourFromCode(fontColour);
 
   PANEL.setTextColor(fclr, BLACK);
@@ -270,13 +286,11 @@ void displaySpeed(int vehicleSpeed, int colourCode) {
   char sp[10] = "";
   sprintf(sp, "%d", vehicleSpeed);
 
-  // Same font for every value - sized to fill the panel for 1-2 digit speeds
-  // (the common case). NOTE: a 3-digit value (100-999) will get its 3rd
-  // digit clipped at the panel edge at this size - there is no font size
-  // that is both "fills the display" for 2 digits AND fits 3 digits on a
-  // 64px-wide panel. Tell me if 100+ needs to display uncut and I'll trade
-  // some size back for that.
-  DMD_Standard_Font* speedFont = &font13;  // FONT32
+  // Sized for the 128x96 (4x3) panel - big enough to read the speed at a
+  // glance while still leaving headroom above for the status line and
+  // below for the bottom-right connection timer.
+  DMD_Standard_Font* speedFont = &font21;   // FONT48
+  DMD_Standard_Font* statusFont = &font7;   // FONT20
 
   PANEL.selectFont(speedFont, 0);
   int textWidth = PANEL.stringWidth(sp);
@@ -292,57 +306,68 @@ void displaySpeed(int vehicleSpeed, int colourCode) {
   // the number matches the same default as the status colour.
   uint16_t numberColour = (colourCode > 0) ? colourFromCode(colourCode) : statusColour;
 
-  PANEL.selectFont(&fontStatus, 0);
+  PANEL.selectFont(statusFont, 0);
   int statusWidth = PANEL.stringWidth(status);
-  int statusHeight = fontStatus.get_height();
 
-  int gap = 2;
-  int blockHeight = textHeight + gap + statusHeight;
-  int startY = (PANEL.height() - blockHeight) / 2;
-  if (startY < 0) startY = 0;
-
+  // Status pinned to the top-middle, independent of the speed number below.
   int statusX = (PANEL.width() - statusWidth) / 2;
   if (statusX < 0) statusX = 0;
-  int statusY = startY;
+  int statusY = 2;
 
+  // Speed number vertically AND horizontally centred in the full panel.
   int numX = (PANEL.width() - textWidth) / 2;
   if (numX < 0) numX = 0;
-  int numY = statusY + statusHeight + gap;
+  int numY = (PANEL.height() - textHeight) / 2;
+  if (numY < 0) numY = 0;
 
   PANEL.selectFont(speedFont, 0);
   PANEL.setTextColor(numberColour, BLACK);
   PANEL.drawStringX(numX, numY, sp, numberColour, 0);
 
-  PANEL.selectFont(&fontStatus, 0);
+  PANEL.selectFont(statusFont, 0);
   PANEL.setTextColor(statusColour, BLACK);
   PANEL.drawStringX(statusX, statusY, status, statusColour, 0);
 
-  drawClock(true);  // redraw it now - the clearScreen() above just erased it
+  drawConnTimer(true);  // redraw it now - clearScreen() above just erased it
 
   PANEL.swapBuffers(true);
 }
 
 void checkHardReset() {
-  static unsigned long st_time = millis();
-  if (digitalRead(HARDRST) == LOW) {
-    if (millis() - st_time > 10000) {
-      if (digitalRead(HARDRST) == LOW) {
-        // Erase the stored IP/port back to 0xFF so setup() falls back to
-        // ip_array/SERVER_PORT from config.h. Writing a hardcoded IP here
-        // used to drift out of sync with ip_array (192,168,2,125 vs
-        // 192,168,0,125) - always restoring the config.h default avoids that.
-        EEPROM.write(0, 255);
-        EEPROM.commit();
-        EEPROM.write(1, 255);
-        EEPROM.commit();
-        EEPROM.write(2, 255);
-        EEPROM.commit();
-        EEPROM.write(3, 255);
-        EEPROM.commit();
-        EEPROM.write(5, 255);
-        EEPROM.commit();
-      }
-    }
+  // st_time used to be set once (at the static's first initialization near
+  // boot) and never re-armed, so 10s after boot ANY momentary LOW glitch on
+  // HARDRST (bounce/noise, not an actual held button) wiped the EEPROM
+  // config. Now the LOW-since timestamp restarts every time the pin goes
+  // HIGH, so a genuine unbroken 10s hold is required, and it fires only once
+  // per hold (won't re-erase every loop() for as long as the button stays down).
+  static unsigned long lowSince = 0;
+  static bool wasLow = false;
+  static bool triggered = false;
+
+  bool isLow = (digitalRead(HARDRST) == LOW);
+
+  if (!isLow) {
+    wasLow = false;
+    triggered = false;
+    return;
+  }
+
+  if (!wasLow) {
+    wasLow = true;
+    lowSince = millis();
+    return;
+  }
+
+  if (triggered) return;
+
+  if (millis() - lowSince > 10000) {
+    triggered = true;
+    // Clear the configured-flags (not the data bytes) so setup() falls back
+    // to ip_array/SERVER_PORT from config.h.
+    EEPROM.write(EEPROM_ADDR_IP_FLAG, 0xFF);
+    EEPROM.commit();
+    EEPROM.write(EEPROM_ADDR_PORT_FLAG, 0xFF);
+    EEPROM.commit();
   }
 }
 
@@ -355,8 +380,22 @@ String getMessageEthernet() {
   size_t len = 0;
 
   client = server->available();
-  while (client.available() > 0 && len < sizeof(buf) - 1) {
-    buf[len++] = client.read();
+  if (!client) return "";
+
+  // A single client.available() snapshot can catch only part of a message
+  // if the sender's write landed across more than one TCP segment. Keep
+  // draining for a short settling window after the last byte instead of
+  // stopping the instant the buffer momentarily looks empty - this waits
+  // out same-message segments without requiring the sender to add a
+  // delimiter (the wire format stays unchanged).
+  unsigned long lastByteMillis = millis();
+  while (len < sizeof(buf) - 1) {
+    if (client.available() > 0) {
+      buf[len++] = client.read();
+      lastByteMillis = millis();
+    } else if (millis() - lastByteMillis > 5) {
+      break;
+    }
   }
   buf[len] = '\0';
 
@@ -381,17 +420,23 @@ int parseCommand(String str) {
     String fourthValue1 = str.substring(thirdCommaIndex1 + 1, fourthCommaIndex1);
     String fifthValue1 = str.substring(fourthCommaIndex1 + 1);
 
-    EEPROM.write(0, secondValue1.toInt());
-    EEPROM.write(1, thirdValue1.toInt());
-    EEPROM.write(2, fourthValue1.toInt());
-    EEPROM.write(3, fifthValue1.toInt());
+    EEPROM.write(EEPROM_ADDR_IP0, secondValue1.toInt());
+    EEPROM.write(EEPROM_ADDR_IP1, thirdValue1.toInt());
+    EEPROM.write(EEPROM_ADDR_IP2, fourthValue1.toInt());
+    EEPROM.write(EEPROM_ADDR_IP3, fifthValue1.toInt());
+    EEPROM.write(EEPROM_ADDR_IP_FLAG, EEPROM_FLAG_SET);  // dedicated flag - an IP octet legitimately being 255 no longer looks "unset"
     EEPROM.commit();
 
   } else if (firstValue == "SETS") {
     // SETS,<port> - stores the TCP listen port in EEPROM, applied after reboot
     if (commaIndex1 == -1) return -1;
     String secondValue1 = str.substring(commaIndex1 + 1);
-    EEPROM.write(5, secondValue1.toInt());
+    long portVal = secondValue1.toInt();
+    if (portVal < 0) portVal = 0;
+    if (portVal > 65535) portVal = 65535;
+    EEPROM.write(EEPROM_ADDR_PORT_LO, portVal & 0xFF);        // port stored as 2 bytes - a single byte can't hold ports above 255 (e.g. the sketch's own default of 1000)
+    EEPROM.write(EEPROM_ADDR_PORT_HI, (portVal >> 8) & 0xFF);
+    EEPROM.write(EEPROM_ADDR_PORT_FLAG, EEPROM_FLAG_SET);
     EEPROM.commit();
 
   } else if (firstValue == "SPEED") {
@@ -412,6 +457,8 @@ int parseCommand(String str) {
     }
 
     int vehicle_speed = secondValue1.toInt();
+    if (vehicle_speed > 9999) vehicle_speed = 9999;    // clamp - sprintf target is char sp[10], unclamped network input could overflow it
+    if (vehicle_speed < -999) vehicle_speed = -999;
 
     displaySpeed(vehicle_speed, colourCode);
 
@@ -458,31 +505,10 @@ int parseCommand(String str) {
     int x2 = packetValue4.toInt();
     int y2 = packetValue5.toInt();
 
-    int i = x1;
-    while (y1 < y2) {
-      while (i < x2) {
-        PANEL.drawPixel(i, y1, BLACK);
-        i++;
-      }
-      y1++;
-      i = x1;
-    }
+    clearDisplay(x1, y1, x2, y2);
   }
 
   return -1;
-}
-
-void printAlive() {
-  delay(50);
-  AliveN = AliveN + ",";
-  AliveN = AliveN + "E";
-  AliveN = AliveN + "N";
-  AliveN = AliveN + "D";
-  AliveN = AliveN + "\0";
-
-  server->println(AliveN);
-  Serial.println(AliveN);
-  AliveN = "START,ALIVE,";
 }
 
 void HeartBeat() {
@@ -498,7 +524,7 @@ void setup() {
   PANEL.init();
 
   // Boot splash - show the logo for 3 seconds, then clear before Ethernet/panel setup continues.
-  PANEL.drawRGBBitmap(0, 0, artistic, 64, 64);
+  PANEL.drawRGBBitmap(0, 0, artistic, 128, 96);
   PANEL.swapBuffers(true);
   delay(3000);
   PANEL.clearScreen(true);
@@ -516,14 +542,14 @@ void setup() {
 
   Serial.print("PORT:");
   int port = SERVER_PORT;
-  if (EEPROM.read(5) < 254) {
-    port = EEPROM.read(5);
+  if (EEPROM.read(EEPROM_ADDR_PORT_FLAG) == EEPROM_FLAG_SET) {
+    port = EEPROM.read(EEPROM_ADDR_PORT_LO) | (EEPROM.read(EEPROM_ADDR_PORT_HI) << 8);
   }
   Serial.println(port);
   server = new EthernetServer(port);
 
-  if (EEPROM.read(0) != 255 && EEPROM.read(1) != 255 && EEPROM.read(2) != 255 && EEPROM.read(3) != 255) {
-    IPAddress SERVER_IP(EEPROM.read(0), EEPROM.read(1), EEPROM.read(2), EEPROM.read(3));
+  if (EEPROM.read(EEPROM_ADDR_IP_FLAG) == EEPROM_FLAG_SET) {
+    IPAddress SERVER_IP(EEPROM.read(EEPROM_ADDR_IP0), EEPROM.read(EEPROM_ADDR_IP1), EEPROM.read(EEPROM_ADDR_IP2), EEPROM.read(EEPROM_ADDR_IP3));
     Ethernet.begin(SERVER_MAC, SERVER_IP);
   } else {
     IPAddress SERVER_IP(ip_array[0], ip_array[1], ip_array[2], ip_array[3]);
@@ -559,11 +585,19 @@ void loop() {
   //commented by NC - start
   String str = getMessageEthernet();
   if (str != "") {
+    // Start (or restart) the connection timer only when a *new* client IP
+    // shows up - repeated traffic from the same client just lets it keep
+    // counting up instead of resetting back to 00:00:00 every message.
+    IPAddress currentClientIP = client.remoteIP();
+    if (!connTimerSynced || currentClientIP != lastClientIP) {
+      setConnTimer(0, 0, 0);
+      lastClientIP = currentClientIP;
+    }
+
     server->println(str);
-    setClock(0, 0, 0);  // reset the "time since last message" counter
     parseCommand(str);
   }
 
-  drawClock(false);
+  drawConnTimer(false);
   checkHardReset();
 }
